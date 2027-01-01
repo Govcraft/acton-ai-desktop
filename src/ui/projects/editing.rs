@@ -22,8 +22,9 @@ use gpui_kit::{
     SharedString, Subscription, Window, div, px,
 };
 
-use super::{LIMITS, ProjectsPage, limit, words};
+use super::{LIMITS, ProjectsPage, checks, limit, words};
 use crate::projects::ChangeId;
+use crate::projects::checks::Typed as Checks;
 use crate::projects::draft::{self, Base, Since};
 use crate::theme::{Palette, Type, Typeset as _, space};
 use crate::trust::shown::one_line;
@@ -52,12 +53,14 @@ pub(super) enum Shows {
 }
 
 /// The fields of the form that are typed in.
-struct Fields {
+pub(super) struct Fields {
     name: Entity<InputState>,
     goal: Entity<InputState>,
     /// What all tasks may use together, and what each may.
     limit: limit::Fields,
     task_limit: limit::Fields,
+    /// The commands that check the work.
+    pub(super) check: checks::Fields,
     instructions: Entity<TextareaState>,
 }
 
@@ -67,8 +70,8 @@ pub(super) struct Editing {
     pub(super) base: Option<Base>,
     pub(super) shows: Shows,
     /// The project as the form has it, except for what is typed.
-    form: ProjectFile,
-    fields: Fields,
+    pub(super) form: ProjectFile,
+    pub(super) fields: Fields,
     text: Entity<EditorState>,
     /// All of the text as it was when this was opened, or as it was last
     /// taken over from the file.
@@ -77,6 +80,8 @@ pub(super) struct Editing {
     pub(super) saving: Option<ChangeId>,
     /// Why it can't be saved, or shown the other way.
     pub(super) trouble: Option<String>,
+    /// The command that was tried last.
+    pub(super) trial: Option<checks::Trial>,
     /// Whether the person is asked if what they typed goes.
     pub(super) dropping: bool,
     /// What became of the file since.
@@ -142,6 +147,7 @@ impl Editing {
             goal: line("Ship 1.0 by the end of January", window, cx),
             limit: limit::Fields::new(window, cx),
             task_limit: limit::Fields::new(window, cx),
+            check: checks::Fields::new(window, cx),
             instructions: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(LINES, LINES_MAX)
@@ -179,6 +185,7 @@ impl Editing {
             text,
             saving: None,
             trouble,
+            trial: None,
             dropping: false,
             since: Since::Same,
             _events: events,
@@ -232,7 +239,7 @@ impl Editing {
             .update(cx, |field, cx| field.set_value(text, window, cx));
     }
 
-    fn fill_the_form(&self, window: &mut Window, cx: &mut Context<ProjectsPage>) {
+    fn fill_the_form(&mut self, window: &mut Window, cx: &mut Context<ProjectsPage>) {
         let ProjectFile {
             name,
             goal,
@@ -241,6 +248,8 @@ impl Editing {
             task_budget,
             ..
         } = self.form.clone();
+        let commands = Checks::of(&self.form);
+        self.fields.check.fill(commands, window, cx);
         let limit = limit::Typed::from(budget);
         self.fields.limit.fill(limit, window, cx);
         let limit = limit::Typed::from(task_budget);
@@ -262,7 +271,7 @@ impl Editing {
     }
 
     /// The project as the form has it now.
-    fn in_the_form(&self, cx: &App) -> ProjectFile {
+    pub(super) fn in_the_form(&self, cx: &App) -> ProjectFile {
         let mut project = self.form.clone();
         project.name = self.fields.name.read(cx).value().trim().to_owned();
         let goal = self.fields.goal.read(cx).value().trim().to_owned();
@@ -274,6 +283,7 @@ impl Editing {
         if let Ok(limit) = self.fields.task_limit.read(cx) {
             project.task_budget = limit;
         }
+        project.check = self.fields.check.typed(cx).written_for(&project);
         project.instructions = self.fields.instructions.read(cx).value().trim().to_owned();
         project
     }
@@ -405,7 +415,7 @@ impl Editing {
 impl ProjectsPage {
     /// Something was typed. What was said of it before is about another
     /// text.
-    fn typed(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+    pub(super) fn typed(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
         if matches!(event, InputEvent::Change)
             && let Some(editing) = &mut self.editing
         {
@@ -414,7 +424,7 @@ impl ProjectsPage {
         }
     }
 
-    fn change(&mut self, change: impl FnOnce(&mut ProjectFile), cx: &mut Context<Self>) {
+    pub(super) fn change(&mut self, change: impl FnOnce(&mut ProjectFile), cx: &mut Context<Self>) {
         if let Some(editing) = &mut self.editing {
             editing.trouble = None;
             change(&mut editing.form);
@@ -549,6 +559,7 @@ impl ProjectsPage {
                 palette,
             ))
             .child(self.worktrees(editing, palette, cx))
+            .children(self.checks(editing, palette, cx))
             .child(setting(
                 "INSTRUCTIONS",
                 "Every agent that works on it is given these, besides its own.",
@@ -580,8 +591,8 @@ impl ProjectsPage {
                         .accessibility_label(format!("Make {place} the first"))
                         .ghost()
                         .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change(|form| comes_first(&mut form.folders, at), cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.change_folders(|folders| comes_first(folders, at), window, cx);
                         }))
                 }))
                 .child(
@@ -590,15 +601,13 @@ impl ProjectsPage {
                         .accessibility_label(format!("Take {place} out"))
                         .ghost()
                         .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change(
-                                |form| {
-                                    if at < form.folders.len() {
-                                        form.folders.remove(at);
-                                    }
-                                },
-                                cx,
-                            );
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let goes = |folders: &mut Vec<PathBuf>| {
+                                if at < folders.len() {
+                                    folders.remove(at);
+                                }
+                            };
+                            this.change_folders(goes, window, cx);
                         })),
                 )
         });
@@ -614,7 +623,7 @@ impl ProjectsPage {
                 })
                 .outline()
                 .small()
-                .on_click(cx.listener(move |this, _, _, cx| this.take_in(&here, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.take_in(&here, window, cx)))
         });
         let ways = h_flex().flex_wrap().gap(space::S3).children(here).child(
             Button::new("project-folder-choose")
@@ -665,16 +674,16 @@ impl ProjectsPage {
                 return;
             };
             if let Some(folder) = folders.into_iter().next() {
-                let _ = this.update(cx, |this, cx| this.take_in(&folder, cx));
+                let _ = this.update_in(cx, |this, window, cx| this.take_in(&folder, window, cx));
             }
         })
         .detach();
     }
 
     /// Adds `folder` to those it is about.
-    fn take_in(&mut self, folder: &Path, cx: &mut Context<Self>) {
+    fn take_in(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let folder = as_written(folder, chrome::home().as_deref());
-        self.change(|form| goes_in(&mut form.folders, folder), cx);
+        self.change_folders(|folders| goes_in(folders, folder), window, cx);
     }
 
     /// Who works on it.
@@ -735,8 +744,31 @@ impl ProjectsPage {
 
     /// Who the person talks with on the project's page.
     fn coordinator(&self, editing: &Editing, palette: Palette, cx: &Context<Self>) -> Div {
-        let picked = editing.form.coordinator.as_deref();
-        let is_here = self.is_about_here(&editing.form);
+        let about = "It splits the work into tasks and hands them out. An agent brings its own \
+             model and role. It counts from the next time the conversation is opened.";
+        self.agent_picked(
+            ("WHO YOU TALK WITH", about),
+            ("project-coordinator", "No agent in particular"),
+            &editing.form,
+            |form| &mut form.coordinator,
+            palette,
+            cx,
+        )
+    }
+
+    /// The agents that a setting of the form can name, and none.
+    pub(super) fn agent_picked(
+        &self,
+        (name, about): (&'static str, &'static str),
+        (id, none): (&'static str, &'static str),
+        form: &ProjectFile,
+        set: fn(&mut ProjectFile) -> &mut Option<String>,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let picked = set(&mut form.clone()).clone();
+        let picked = picked.as_deref();
+        let is_here = self.is_about_here(form);
         let known = self.agents.iter();
         let known = known.filter(|(_, source)| is_here || *source == AgentSource::Own);
         let known: Vec<Arc<str>> = known.map(|(name, _)| Arc::clone(name)).collect();
@@ -747,24 +779,20 @@ impl ProjectsPage {
             .chain(known.into_iter().chain(other).map(Some))
             .map(|agent| {
                 let name = agent.as_deref();
-                let id = name.map_or_else(|| "none".to_owned(), |name| format!("agent-{name}"));
-                let says = name.map_or_else(
-                    || "No agent in particular".to_owned(),
-                    |name| one_line(name, 60),
-                );
-                let button = Button::new(SharedString::from(format!("project-coordinator-{id}")))
+                let which = name.map_or_else(|| "none".to_owned(), |name| format!("agent-{name}"));
+                let says = name.map_or_else(|| none.to_owned(), |name| one_line(name, 60));
+                let button = Button::new(SharedString::from(format!("{id}-{which}")))
                     .label(says)
                     .small();
                 let is_picked = picked == name;
                 one_of(button, is_picked, palette).on_click(cx.listener(move |this, _, _, cx| {
                     let agent = agent.as_deref().map(str::to_owned);
-                    this.change(|form| form.coordinator = agent, cx);
+                    this.change(|form| *set(form) = agent, cx);
                 }))
             });
         setting(
-            "WHO YOU TALK WITH",
-            "It splits the work into tasks and hands them out. An agent brings its own model and \
-             role. It counts from the next time the conversation is opened.",
+            name,
+            about,
             h_flex().flex_wrap().gap(space::S3).children(row),
             palette,
         )

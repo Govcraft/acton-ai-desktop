@@ -7,6 +7,7 @@
 //!
 //! Pure functions. A front end has the fields.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_ai::agreements::FileShown;
@@ -118,9 +119,42 @@ pub fn goes_to(base: Option<&Base>, gone: bool) -> SaveProjectTo {
     }
 }
 
+/// What the person saw in the file while they typed, for telling which of the
+/// commands that check the tasks' work are theirs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Typing {
+    /// The file's project in each version that they saw. Empty for one that
+    /// they made.
+    pub before: Vec<ProjectFile>,
+    /// Their home folder.
+    pub home: PathBuf,
+}
+
+impl Typing {
+    /// What they saw in `had`. `None` when a version can't be read: a command
+    /// of somebody else's may be in it, and then they are asked about all.
+    #[must_use]
+    pub fn over(had: &[&Base], home: PathBuf) -> Option<Self> {
+        let before = had.iter().map(|base| base.project().ok());
+        let before = before.collect::<Option<_>>()?;
+        Some(Self { before, home })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_that_can_not_be_read_leaves_nothing_for_typed() {
+        let home = PathBuf::from("/home/me");
+        let (good, bad) = (base(TEXT), base("no project"));
+        let typing = Typing::over(&[&good], home.clone()).expect("it is read");
+        assert_eq!(typing.before, [good.project().expect("it is a project's")]);
+        assert_eq!(Typing::over(&[&good, &bad], home.clone()), None);
+        let made = Typing::over(&[], home).expect("there was nothing to read");
+        assert!(made.before.is_empty());
+    }
 
     const TEXT: &str = "---\n# mine\nproviders: [local]\ncolor: red\n---\nBe brief.\n";
 

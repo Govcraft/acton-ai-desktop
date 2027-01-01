@@ -15,8 +15,8 @@ use crate::tasks::NotDone;
 use crate::trust::shown::one_line;
 use crate::trust::{self, NoFolder, Tools};
 use crate::ui::format;
-use crate::ui::projects::limit;
 use crate::ui::projects::words::{LINE_MAX, place_of, sentence};
+use crate::ui::projects::{check_words, limit};
 
 /// What stands in the place of the tasks when there are none.
 pub const NONE: &str = "Nobody works on this project yet. Give an agent a task.";
@@ -124,7 +124,9 @@ impl Part {
     pub fn of(view: &TaskView) -> Self {
         match &view.now {
             TaskNow::Asks(_) => return Self::NeedsYou,
-            TaskNow::Starting | TaskNow::Working | TaskNow::Stopping => return Self::Working,
+            TaskNow::Starting | TaskNow::Working | TaskNow::Checking(_) | TaskNow::Stopping => {
+                return Self::Working;
+            }
             TaskNow::Queued(_) => return Self::Waiting,
             TaskNow::Elsewhere => return Self::Elsewhere,
             _ => {}
@@ -251,6 +253,7 @@ pub fn stands(view: &TaskView) -> String {
         TaskNow::Asks(many) => return format!("Asks you {many} questions"),
         TaskNow::Starting => "Is being set up",
         TaskNow::Working => "Is at work",
+        TaskNow::Checking(step) => check_words::step(*step),
         TaskNow::Stopping => "Is being stopped",
         TaskNow::Queued(QueuedFor::Place) => "Begins when another task is done",
         TaskNow::Queued(QueuedFor::Model) => {

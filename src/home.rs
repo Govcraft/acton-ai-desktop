@@ -160,8 +160,10 @@ impl Home {
                     // A run without tasks has none that a project could keep.
                     let work = tasks.as_ref().map(|places| places.tasks.clone());
                     let work = work.unwrap_or_else(|| folder.join("tasks"));
+                    let answers = launch.agents.answers.clone();
                     let started =
-                        projects::actor::Kept::start(&mut runtime, &common, folder, work).await;
+                        projects::actor::Kept::start(&mut runtime, &common, folder, work, answers);
+                    let started = started.await;
                     Some(started?)
                 }
                 None => None,

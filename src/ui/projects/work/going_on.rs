@@ -129,6 +129,11 @@ impl Board {
         true
     }
 
+    /// What takes the keyboard for the question, while one is up.
+    pub(super) fn what_broke_off_at(&self) -> Option<FocusHandle> {
+        self.going_on.up.as_ref().map(|up| up.focus.clone())
+    }
+
     /// Has a task go on where it was, from its row or from the question.
     pub(super) fn has_it_go_on(&mut self, number: u32, cx: &mut Context<Self>) {
         self.going_on.answered.insert(number, false);

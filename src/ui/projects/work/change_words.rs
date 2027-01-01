@@ -31,6 +31,9 @@ pub const KEPT: &str = "The change becomes a branch of your repository, and the 
 pub const AT_WORK: &str = "The agent is still at work. This is how far it is. Whatever you \
      decide stops it first.";
 
+/// The same for the lines of a file that changed as they were read.
+pub const CHANGES_IT: &str = "Its agent is changing this file. It shows here once it has answered.";
+
 /// That the change is not the one the person decided about.
 pub const CHANGED_SINCE: &str = "The agent changed something since you looked, so nothing was \
      done. This is how it is now.";

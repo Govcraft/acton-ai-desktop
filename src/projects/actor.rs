@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::projects::{
-    LookAtProjects, ProjectKeeper, ProjectList, ProjectsChanged, RemoveProject, SaveProject,
+    AgreeToChecks, FoundProject, LookAtProjects, ProjectKeeper, ProjectList, ProjectsChanged,
+    RemoveProject, SaveProject,
 };
 use acton_reactive::prelude::runtime::mpsc;
 use acton_reactive::prelude::runtime::sync::watch;
@@ -17,6 +18,7 @@ use acton_reactive::prelude::*;
 use anyhow::Context as _;
 
 use super::Bridge;
+use super::draft::Typing;
 use super::id::ChangeId;
 use super::state::{Change, Effect, Event, Outcome, ProjectsView};
 use crate::open_chats::child;
@@ -135,17 +137,20 @@ pub(crate) struct Kept {
 impl Kept {
     /// Starts the owner under `workspace`, for the projects in `folder`, whose
     /// tasks are kept in `tasks`. Neither need be there. A project with work
-    /// that nobody decided about is not deleted.
+    /// that nobody decided about is not deleted. What the person agrees to is
+    /// kept in `answers`.
     pub(crate) async fn start(
         runtime: &mut ActorRuntime,
         workspace: &SupervisorHandle,
         folder: PathBuf,
         tasks: PathBuf,
+        answers: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
         let (published, _) = watch::channel(ProjectsView::default());
         let start = Start {
             keeper: ProjectKeeper::spawn(runtime, folder, tasks).await,
             feed: published.clone(),
+            answers,
         };
         let config = child("projects", workspace, runtime)?;
         let owner = workspace
@@ -179,6 +184,8 @@ struct Start {
     keeper: ActorHandle,
     /// Where the window reads it all from.
     feed: watch::Sender<ProjectsView>,
+    /// The file with what the person agreed to.
+    answers: Option<PathBuf>,
 }
 
 /// The projects there are, as the engine's keeper last said.
@@ -237,7 +244,7 @@ fn advance(actor: &mut ManagedActor<Started, Projects>, event: Event) {
         is_new
     });
     let Some(effect) = effect else { return };
-    let keeper = start.keeper.clone();
+    let (keeper, answers) = (start.keeper.clone(), start.answers.clone());
     let back = actor.handle().clone();
     // Not given up on when the actor stops: the person wants it done, and
     // the keeper answers in a moment.
@@ -245,7 +252,7 @@ fn advance(actor: &mut ManagedActor<Started, Projects>, event: Event) {
         let event = match effect {
             Effect::Look => Event::Looked(look(&keeper).await),
             Effect::Make(id, change) => {
-                let outcome = make(&keeper, change).await;
+                let outcome = make(&keeper, answers, change).await;
                 Event::Came(id, outcome, look(&keeper).await.ok())
             }
         };
@@ -265,19 +272,22 @@ async fn look(keeper: &ActorHandle) -> Result<Arc<ProjectList>, Arc<str>> {
 
 /// Has the keeper make `change`, in the person's name: nothing a model does
 /// leads here.
-async fn make(keeper: &ActorHandle, change: Change) -> Outcome {
+async fn make(keeper: &ActorHandle, answers: Option<PathBuf>, change: Change) -> Outcome {
     let not_said = |error: AskError| {
         tracing::warn!(%error, "it is not known whether a project was changed");
         Outcome::Unknown
     };
     match change {
-        Change::Save { to, text } => {
+        Change::Save { to, text, agrees } => {
             let text = text.to_string();
             let saved = keeper.ask_with_timeout(SaveProject { to, text }, WITHIN);
-            saved.await.map_or_else(not_said, |saved| {
-                let saved = saved.result.map(Box::new);
-                saved.map_or_else(Outcome::NotChanged, Outcome::Saved)
-            })
+            let saved = match saved.await.map(|saved| saved.result) {
+                Ok(Ok(saved)) => saved,
+                Ok(Err(why)) => return Outcome::NotChanged(why),
+                Err(error) => return not_said(error),
+            };
+            let trouble = agree(keeper, answers, &saved, agrees).await.err();
+            Outcome::Saved(Box::new(saved), trouble)
         }
         Change::Remove(shown) => {
             let removed = keeper.ask_with_timeout(RemoveProject { shown }, WITHIN);
@@ -288,4 +298,29 @@ async fn make(keeper: &ActorHandle, change: Change) -> Outcome {
             })
         }
     }
+}
+
+/// Notes that the person agreed to the commands that they typed in `saved`.
+/// The engine finds out which those are.
+async fn agree(
+    keeper: &ActorHandle,
+    answers: Option<PathBuf>,
+    saved: &FoundProject,
+    typing: Option<Arc<Typing>>,
+) -> Result<(), Arc<str>> {
+    // Where nothing is kept, the project's page asks about them.
+    let (Some(kept_in), Some(typing), true) = (answers, typing, saved.project.check.is_some())
+    else {
+        return Ok(());
+    };
+    let agree = AgreeToChecks {
+        file: saved.shown.path.clone(),
+        saved: Box::new(saved.project.clone()),
+        before: typing.before.clone(),
+        home: typing.home.clone(),
+        kept_in,
+    };
+    let agreed = keeper.ask_with_timeout(agree, WITHIN).await;
+    let agreed = agreed.map_err(|error| Arc::from(error.to_string()))?;
+    agreed.result.map_err(|why| Arc::from(why.to_string()))
 }

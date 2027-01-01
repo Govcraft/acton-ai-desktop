@@ -26,7 +26,7 @@ use gpui_kit::{
     StyleRefinement, Subscription, Task, Window, div,
 };
 
-use super::{Asked as For, Board, change, raise, words};
+use super::{Asked as For, Board, change, checked, raise, words};
 use crate::chat::state::OPENS_AFTER;
 use crate::chat::{Answer, ChatView, EntryId, Intent as ChatIntent, Verdict};
 use crate::instructions;
@@ -37,6 +37,7 @@ use crate::typed;
 use crate::ui::calls::{CallKey, Tooling};
 use crate::ui::check::said;
 use crate::ui::press::{Press, Presses};
+use crate::ui::projects::check_words;
 use crate::ui::projects::words::LINE_MAX;
 use crate::ui::queued::{Waits, WaitsFor};
 use crate::ui::reason::{self, About, Asked, Reason, Written};
@@ -230,7 +231,10 @@ impl Board {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if self.go_to_what_broke_off(window, cx) || self.go_to_a_start(window, cx) {
+        if self.go_to_a_command(window, cx)
+            || self.go_to_what_broke_off(window, cx)
+            || self.go_to_a_start(window, cx)
+        {
             return true;
         }
         let Some(shown) = self.in_front().and_then(|page| page.chat.as_ref()) else {
@@ -816,7 +820,11 @@ impl Board {
                         let who = words::used_and_who(view, self.folder_of(&view.task.folder));
                         let says = match part {
                             // The answer is in the chat below.
-                            Some(words::Part::Answered) => who,
+                            Some(words::Part::Answered) => {
+                                let check = checked::of(view).and_then(check_words::short);
+                                check
+                                    .map_or_else(|| who.clone(), |check| format!("{check} · {who}"))
+                            }
                             _ => format!("{} · {who}", words::stands(view)),
                         };
                         div()

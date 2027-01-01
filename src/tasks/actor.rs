@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::agents::AgentKeeper;
-use acton_ai::agreements::Agreements;
+use acton_ai::agreements::{Agreements, Answer};
 use acton_ai::config::ActonAIConfig;
 use acton_ai::instructions::InstructionFilesConfig;
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
@@ -23,9 +23,11 @@ use acton_ai::projects::work::coordinator::{
     AnswerStart, CloseCoordinator, OpenCoordinator, StopAll,
 };
 use acton_ai::projects::work::{
-    EnterProject, HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView,
-    ProjectWork, PutOffTasks, ReadTaskDiff, SetTaskBudget, Settle, SettleTask, StartTask, StopTask,
-    TaskNow, TaskRuns, TaskSaid, TaskStage, WatchTasks, WorkConfig, chats_of,
+    AnswerCheck, CheckCommand, CheckTask, EnterProject, FitTask, HandOut, LeaveProject,
+    LookAtChecks, LookAtTask, LookAtTasks, OpenTask, ProjectView, ProjectWork, PutOffTasks,
+    ReadTaskDiff, SetTaskBudget, Settle, SettleTask, StartTask, StopTask, StopTrials,
+    SwapTaskVersions, TaskError, TaskNow, TaskRuns, TaskSaid, TaskStage, TryCheck, WatchTasks,
+    WorkConfig, chats_of,
 };
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::types::ChangeId;
@@ -50,6 +52,10 @@ use crate::trust::{self, Closed, NoFolder};
 /// project's files and starts what its setup names, which can take long.
 const WITHIN: Duration = Duration::from_secs(600);
 
+/// How long a command gets that the person tries. The engine ends it after the
+/// time that the project gives a check, an hour at most.
+const TRIED_WITHIN: Duration = Duration::from_secs(70 * 60);
+
 /// How long all agents get to let go when the app closes.
 const LEFT_WITHIN: Duration = Duration::from_secs(3);
 
@@ -63,6 +69,9 @@ const RESTS_FOR: Duration = Duration::from_secs(5);
 pub enum Intent {
     /// They are about to see the tasks of this project.
     Show(Box<FoundProject>),
+    /// They are about to ask for something in this project, and do not come
+    /// to work in it: nothing that broke off goes on for that.
+    Prepare(Box<FoundProject>),
     /// They ask for something in the project with this key. What came of it
     /// is in the view under this name ([`TasksView::came_of`]).
     Make(OrderId, Arc<str>, Order),
@@ -209,10 +218,13 @@ impl Kept {
         workspace: &SupervisorHandle,
         setup: Setup,
     ) -> anyhow::Result<Self> {
+        let sandbox = setup.config.sandbox.as_ref();
+        let mut view = TasksView::default();
+        view.is_unconfined = sandbox.is_some_and(|sandbox| sandbox.enabled == Some(false));
         let start = Start {
             setup: Arc::new(setup),
             works: watch::Sender::new(HashMap::new()),
-            feed: watch::Sender::new(TasksView::default()),
+            feed: watch::Sender::new(view),
             store: Arc::default(),
         };
         let config = child("tasks", workspace, runtime)?;
@@ -264,6 +276,18 @@ struct Moved {
     now: ProjectView,
 }
 
+/// To itself: the commands of this project that check work may be others.
+#[acton_message]
+struct LookAtTheChecks(Arc<str>);
+
+/// The commands that check the work in a project, as its file is now.
+#[acton_message]
+struct ChecksAre {
+    key: Arc<str>,
+    look: u64,
+    checks: Arc<[CheckCommand]>,
+}
+
 /// What came of an order.
 #[acton_message]
 struct Came {
@@ -288,13 +312,24 @@ struct Rested {
     rest: u64,
 }
 
+/// A project that is being opened.
+#[derive(Clone, Debug, Default)]
+struct Opening {
+    /// Whether the person comes to work in it.
+    enters: bool,
+    /// What is asked for in it.
+    orders: Vec<(OrderId, Order)>,
+}
+
 /// The tasks of the projects that are open.
 #[acton_actor]
 struct Tasks {
     start: Option<Start>,
     /// The projects that are being opened, and what is asked for in them
     /// until then.
-    opening: HashMap<Arc<str>, Vec<(OrderId, Order)>>,
+    opening: HashMap<Arc<str>, Opening>,
+    /// Which look at the checks of each project is the last.
+    checks_looked: HashMap<Arc<str>, u64>,
     /// The chats that are shown, so that one has a single front however
     /// often the person comes back to it.
     chats: HashMap<(Arc<str>, u32), TaskChat>,
@@ -327,7 +362,8 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
 
     tasks
         .mutate_on_sync::<Intent>(|actor, ctx| match ctx.message().clone() {
-            Intent::Show(project) => show(actor, *project),
+            Intent::Show(project) => show(actor, *project, true),
+            Intent::Prepare(project) => show(actor, *project, false),
             Intent::Make(id, key, order) => {
                 if let Order::Open { number, .. } = order {
                     let task = (Arc::clone(&key), number);
@@ -344,7 +380,8 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
         })
         .mutate_on_sync::<Opened>(|actor, ctx| {
             let Opened { key, work } = ctx.message().clone();
-            let waiting = actor.model.opening.remove(&key).unwrap_or_default();
+            let opening = actor.model.opening.remove(&key).unwrap_or_default();
+            let waiting = opening.orders;
             match work {
                 Ok(work) => {
                     let Some(start) = &actor.model.start else {
@@ -354,7 +391,10 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
                         works.insert(Arc::clone(&key), work);
                     });
                     follow(actor, &key);
-                    enter(actor, &key);
+                    if opening.enters {
+                        enter(actor, &key);
+                    }
+                    look_at_the_checks(actor, &key);
                     for (id, order) in waiting {
                         make(actor, id, Arc::clone(&key), order);
                     }
@@ -374,12 +414,36 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
                 let runs = runs_of(&now, *number);
                 *of != key || runs.is_some_and(|runs| chat.is_of(runs))
             });
+            let file = |view: &ProjectView| view.project.as_ref().map(|it| it.shown.clone());
+            let says = file(&now);
+            let mut is_same = true;
             if let Some(start) = &actor.model.start {
                 start.feed.send_modify(|view| {
-                    view.projects.insert(Arc::clone(&key), now);
+                    let was = view.projects.insert(Arc::clone(&key), now);
+                    is_same = was.is_some_and(|was| file(&was) == says);
                 });
             }
+            if !is_same {
+                look_at_the_checks(actor, &key);
+            }
             note_the_rests(actor, &key);
+        })
+        .mutate_on_sync::<LookAtTheChecks>(|actor, ctx| {
+            let LookAtTheChecks(key) = ctx.message().clone();
+            look_at_the_checks(actor, &key);
+        })
+        .mutate_on_sync::<ChecksAre>(|actor, ctx| {
+            let ChecksAre { key, look, checks } = ctx.message().clone();
+            // One that began later knows better.
+            if actor.model.checks_looked.get(&key) != Some(&look) {
+                return;
+            }
+            if let Some(start) = &actor.model.start {
+                start.feed.send_if_modified(|view| {
+                    let was = view.checks.insert(key, Arc::clone(&checks));
+                    was.is_none_or(|was| was != checks)
+                });
+            }
         })
         .mutate_on_sync::<Rested>(|actor, ctx| {
             let Rested { key, number, rest } = ctx.message().clone();
@@ -457,7 +521,7 @@ fn folders_of(project: &FoundProject) -> Vec<PathBuf> {
 
 /// Opens a project, or has its tasks looked at again: another program may
 /// have done something with them.
-fn show(actor: &mut Running, project: FoundProject) {
+fn show(actor: &mut Running, project: FoundProject, enters: bool) {
     let key: Arc<str> = Arc::from(project.key.as_str());
     if let Some(work) = work_of(actor, &key) {
         if let Some(start) = &actor.model.start {
@@ -467,7 +531,10 @@ fn show(actor: &mut Running, project: FoundProject) {
                 }
             });
         }
-        enter(actor, &key);
+        if enters {
+            enter(actor, &key);
+        }
+        look_at_the_checks(actor, &key);
         drop(actor.handle().tracker().spawn(async move {
             if let Err(error) = work.ask_with_timeout(LookAtTasks, WITHIN).await {
                 tracing::warn!(%error, "the tasks are the ones known so far");
@@ -475,13 +542,16 @@ fn show(actor: &mut Running, project: FoundProject) {
         }));
         return;
     }
-    if actor.model.opening.contains_key(&key) {
+    if let Some(opening) = actor.model.opening.get_mut(&key) {
+        opening.enters |= enters;
         return;
     }
     let Some(start) = actor.model.start.clone() else {
         return;
     };
-    actor.model.opening.insert(Arc::clone(&key), Vec::new());
+    let orders = Vec::new();
+    let opening = Opening { enters, orders };
+    actor.model.opening.insert(Arc::clone(&key), opening);
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
         let folders = folders_of(&project);
@@ -490,6 +560,30 @@ fn show(actor: &mut Running, project: FoundProject) {
         let work = work.map(|actor| Work { actor, folders });
         let work = work.map_err(|error| Arc::from(format!("{error:#}")));
         me.send(Opened { key, work }).await;
+    }));
+}
+
+/// Finds out which commands check the work in a project, and about which the
+/// person has to be asked.
+fn look_at_the_checks(actor: &mut Running, key: &Arc<str>) {
+    let Some(work) = work_of(actor, key) else {
+        return;
+    };
+    let last = actor.model.checks_looked.entry(Arc::clone(key));
+    let last = last.or_default();
+    *last += 1;
+    let look = *last;
+    let (me, key) = (actor.handle().clone(), Arc::clone(key));
+    drop(actor.handle().tracker().spawn(async move {
+        let looked = work.ask_with_timeout(LookAtChecks, WITHIN).await;
+        match looked.map(|looked| looked.result) {
+            Ok(Ok(checks)) => {
+                let checks = checks.into();
+                me.send(ChecksAre { key, look, checks }).await;
+            }
+            Ok(Err(why)) => tracing::warn!(%why, "a project's checks are not known"),
+            Err(error) => tracing::warn!(%error, "a project's checks are not known"),
+        }
     }));
 }
 
@@ -537,7 +631,7 @@ async fn open(
         words,
         closed,
         file,
-        agents,
+        agents: agents_at,
         instructions,
         adds,
         ..
@@ -546,7 +640,7 @@ async fn open(
     let store = start.store.get_or_try_init(|| store(ai, places));
     let store = store.await?;
     let home = dirs::home_dir().unwrap_or_default();
-    let agents = agents.folders(folder);
+    let agents = agents_at.folders(folder);
     let agents = AgentKeeper::spawn(&mut runtime, agents).await;
     let (closed, file, adds) = (closed.clone(), file.clone(), Arc::clone(adds));
     let mut how = WorkConfig::new(
@@ -565,6 +659,9 @@ async fn open(
         file.iter().fold(start, SafeStart::settings_file)
     })
     .adding(move |builder| adds(builder));
+    if let Some(answers) = &agents_at.answers {
+        how = how.agreed_in(answers);
+    }
     if let instructions::Wanted::On(places) = instructions {
         let answers = Agreements::spawn(&mut runtime, places.answers.clone()).await;
         let mut files = InstructionFilesConfig::new(answers);
@@ -695,7 +792,7 @@ fn close(actor: &Running, key: &Arc<str>, number: u32) {
 /// leads here.
 fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
     if let Some(waiting) = actor.model.opening.get_mut(&key) {
-        waiting.push((id, order));
+        waiting.orders.push((id, order));
         return;
     }
     let (Some(work), Some(start)) = (work_of(actor, &key), actor.model.start.clone()) else {
@@ -723,7 +820,11 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
             }
             | Order::Start(number)
             | Order::Open { number, .. }
+            | Order::Check(number)
+            | Order::Fit { number, .. }
+            | Order::Swap { number, .. }
             | Order::Settle(number, Settle::Merge { .. }) => Some(Where::Task(*number)),
+            Order::Try { folder, .. } => Some(Where::Folder(folder.clone())),
             Order::HandOut { .. } => Some(Where::First),
             _ => None,
         };
@@ -769,6 +870,52 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
                 // One that was not open any more is gone from the view.
                 answered.await.map(|_| Done::Heard).map_err(unknown)
             }
+            Order::Check(number) => {
+                let checked = work.ask_with_timeout(CheckTask { number }, WITHIN).await;
+                heard(checked.map(|checked| checked.result.map(drop)))
+            }
+            Order::Fit { number, change } => {
+                let fit = FitTask {
+                    number,
+                    change,
+                    agreed: false,
+                };
+                let fitted = work.ask_with_timeout(fit, WITHIN).await;
+                heard(fitted.map(|fitted| fitted.result))
+            }
+            Order::Swap { number, change } => {
+                let swap = SwapTaskVersions {
+                    number,
+                    change,
+                    agreed: false,
+                };
+                let swapped = work.ask_with_timeout(swap, WITHIN).await;
+                heard(swapped.map(|swapped| swapped.result))
+            }
+            Order::AnswerCheck { check, agrees } => {
+                let answer = AnswerCheck {
+                    folder: check.folder,
+                    command: check.command,
+                    answer: if agrees {
+                        Answer::Use
+                    } else {
+                        Answer::LeaveOut
+                    },
+                };
+                let answered = work.ask_with_timeout(answer, WITHIN).await;
+                me.send(LookAtTheChecks(Arc::clone(&key))).await;
+                heard(answered.map(|answered| answered.result))
+            }
+            Order::Try { folder, command } => {
+                let command = command.to_string();
+                let tried = work.ask_with_timeout(TryCheck { folder, command }, TRIED_WITHIN);
+                let tried = tried.await.map_err(unknown);
+                tried.and_then(|tried| Ok(Done::Tried(Box::new(tried.result?))))
+            }
+            Order::StopTrying => {
+                work.send(StopTrials).await;
+                Ok(Done::Heard)
+            }
             Order::PutOff(tasks) => {
                 let put_off = work.ask_with_timeout(PutOffTasks { tasks }, WITHIN).await;
                 put_off.map(|_| Done::Heard).map_err(unknown)
@@ -806,6 +953,11 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
 fn unknown(error: AskError) -> NotDone {
     tracing::warn!(%error, "it is not known what came of an order");
     NotDone::Unknown
+}
+
+fn heard(answer: Result<Result<(), TaskError>, AskError>) -> Result<Done, NotDone> {
+    answer.map_err(unknown)??;
+    Ok(Done::Heard)
 }
 
 fn said(answer: Result<TaskSaid, AskError>) -> Result<Done, NotDone> {
