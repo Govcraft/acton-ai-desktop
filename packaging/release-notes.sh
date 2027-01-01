@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Prints the first part of a release's notes: what to download, what an
-# unsigned app looks like, and which acton-ai is inside. GitHub adds the
-# list of changes below it.
+# Prints the first part of a release's notes: what is new, what to download,
+# what an unsigned app looks like, and which acton-ai is inside. GitHub adds
+# the list of changes below it.
+#
+# What is new comes from packaging/notes/VERSION.md, when there is one.
 #
 # Usage: packaging/release-notes.sh VERSION
 set -euo pipefail
@@ -22,7 +24,13 @@ if [[ $version == *-* ]]; then
 
 NOTES
 fi
+if [ -f "$root/packaging/notes/$version.md" ]; then
+  cat "$root/packaging/notes/$version.md"
+  printf '\n'
+fi
 cat <<NOTES
+## Download
+
 | Your computer | Download |
 | --- | --- |
 | Mac with Apple silicon (M1 and newer) | \`$name-macos-apple-silicon.dmg\` |
