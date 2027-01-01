@@ -21,10 +21,14 @@ use crate::ui::projects::check_words::{self, Tone};
 use crate::ui::projects::{checks, limit};
 use crate::ui::{scrolls, sent};
 
-/// The check of a task that has answered, unless there was nothing to check.
+/// The check of a task that has answered, or that broke off when the app
+/// ended, unless there was nothing to check.
 pub(super) fn of(view: &TaskView) -> Option<&TaskCheck> {
-    let is_answered = matches!(view.task.stage, TaskStage::Answered { .. });
-    let check = view.task.check.as_ref().filter(|_| is_answered)?;
+    let rests = matches!(
+        view.task.stage,
+        TaskStage::Answered { .. } | TaskStage::BrokenOff
+    );
+    let check = view.task.check.as_ref().filter(|_| rests)?;
     (check.outcome != CheckOutcome::NothingToCheck).then_some(check)
 }
 
