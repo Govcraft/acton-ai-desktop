@@ -48,7 +48,8 @@ pub enum Tone {
 pub const fn tone(check: &TaskCheck) -> Tone {
     match check.outcome {
         CheckOutcome::Passed | CheckOutcome::NothingToCheck => Tone::Good,
-        CheckOutcome::Failed(_) => Tone::Bad,
+        CheckOutcome::Failed(_)
+        | CheckOutcome::Undecided(Undecided::NotFinished { failed: Some(_) }) => Tone::Bad,
         // And whatever word a later engine has for it.
         _ => Tone::Open,
     }
@@ -99,7 +100,13 @@ pub const fn step(step: CheckStep) -> &'static str {
 pub const fn short(check: &TaskCheck) -> Option<&'static str> {
     match check.outcome {
         CheckOutcome::Passed => Some("Its check passed"),
-        CheckOutcome::Failed(_) => Some("Its check failed"),
+        CheckOutcome::Failed(_)
+        | CheckOutcome::Undecided(Undecided::NotFinished { failed: Some(_) }) => {
+            Some("Its check failed")
+        }
+        CheckOutcome::Undecided(Undecided::NotFinished { .. }) => {
+            Some("Its check has not finished")
+        }
         CheckOutcome::NothingToCheck => None,
         _ => Some("Not checked"),
     }
@@ -171,6 +178,15 @@ fn undecided(why: &Undecided, command: &str) -> String {
         Undecided::NotAgreed => format!(
             "The work was not checked, because you have not agreed to {command}. The project's \
              page asks you."
+        ),
+        Undecided::NotFinished { failed: None } => "The check has not finished, so nobody can \
+             tell whether the work is right."
+            .to_owned(),
+        Undecided::NotFinished {
+            failed: Some(failed),
+        } => format!(
+            "The check has failed: {command} {failed}. It was to run without the change too, \
+             which would say whether that is why, and has not finished."
         ),
         Undecided::Stopped => "The work is not checked: that was stopped.".to_owned(),
         Undecided::FailsWithoutToo(failed) => format!(
@@ -336,6 +352,27 @@ mod tests {
             )
         );
         assert!(printed(&said).is_empty());
+    }
+
+    #[test]
+    fn a_check_that_was_cut_off_says_how_far_it_was() {
+        let cut_off = |failed: Value| {
+            let failed = json!({ "not_finished": { "failed": failed } });
+            check(
+                json!({ "undecided": failed }),
+                json!({ "printed": "1 failed" }),
+            )
+        };
+        let had_failed = cut_off(json!({ "exited": 1 }));
+        assert_eq!(short(&had_failed), Some("Its check failed"));
+        assert_eq!(tone(&had_failed), Tone::Bad);
+        let says = came(&had_failed, false).expect("it says so");
+        let begins = "The check has failed: “make test” ended with exit code 1.";
+        assert!(says.starts_with(begins), "{says}");
+        assert_eq!(printed(&had_failed), [("WHAT IT PRINTED", "1 failed")]);
+        let was_running = cut_off(Value::Null);
+        assert_eq!(short(&was_running), Some("Its check has not finished"));
+        assert_eq!(tone(&was_running), Tone::Open);
     }
 
     #[test]

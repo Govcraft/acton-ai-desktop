@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use acton_ai::projects::work::{Task, TaskError, TaskStage};
 use acton_ai::worktrees::{
-    Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotFitted, NotKept, NotMerged, WorktreeError,
+    Change, ChangedFile, HowChanged, LeftOut, MadeOf, MergeAs, NotFitted, NotKept, NotMarked,
+    NotMerged, SideDid, WorktreeError,
 };
 
 use crate::diff::Note;
@@ -160,15 +161,36 @@ fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
             "Its agent has to fit it to your branch, or is at it."
         };
         let both = format!("{does} Both had changed {}.", names(&fitted.clashed));
-        let unseen = (!fitted.not_marked.is_empty()).then(|| {
-            format!(
-                "Look at {}: git could not show where they clash.",
-                names(&fitted.not_marked)
-            )
+        let unseen = fitted.not_marked.iter();
+        let unseen = unseen.map(|file| {
+            let made = fitted.has_answer.then(|| change.made_of(file));
+            one_sided(file, made)
         });
         [both].into_iter().chain(unseen)
     });
     since.chain(brings).chain(fitted)
+}
+
+/// What became of a file that clashed where git could not show it. Nothing in
+/// the files says so, and what one side did may be lost. `made` is what the
+/// change makes of it, once its agent has answered.
+fn one_sided(file: &NotMarked, made: Option<MadeOf>) -> String {
+    let did = |side: &SideDid| one_line(&side.to_string(), LINE_MAX);
+    let did = format!(
+        "{}: your branch {}, and the agent {}.",
+        name(&file.path),
+        did(&file.on_branch),
+        did(&file.in_change)
+    );
+    let Some(made) = made else { return did };
+    let now = match made {
+        MadeOf::StaysAway => "It stays away.",
+        MadeOf::ComesBack => "This change brings it back.",
+        MadeOf::AsOnBranch => "It stays as your branch has it.",
+        MadeOf::Deleted => "This change deletes it.",
+        _ => "This change has another version of it.",
+    };
+    format!("{did} {now}")
 }
 
 /// A task as the engine names it beside a change, as in `task 3`.
@@ -468,6 +490,8 @@ pub fn branch_for(title: &str, number: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -481,6 +505,22 @@ mod tests {
         assert_eq!(name("../../HEAD.lock"), "agents/head-lock");
         assert!(name(&"word ".repeat(40)).len() < 60);
         assert!(name(&"w".repeat(400)).len() < 60);
+    }
+
+    #[test]
+    fn a_file_that_one_side_deleted_is_named_with_what_became_of_it() {
+        let file = json!({
+            "path": "words.py",
+            "on_branch": "deleted",
+            "in_change": { "renamed_to": "text.py" },
+        });
+        let file: NotMarked = serde_json::from_value(file).expect("it is one");
+        let did = "words.py: your branch deleted it, and the agent renamed it to text.py.";
+        assert_eq!(one_sided(&file, None), did);
+        assert_eq!(
+            one_sided(&file, Some(MadeOf::ComesBack)),
+            format!("{did} This change brings it back.")
+        );
     }
 
     #[test]
