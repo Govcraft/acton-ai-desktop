@@ -4,7 +4,7 @@ use std::path::Path;
 
 use acton_ai::projects::FolderTrouble;
 use acton_ai::projects::work::{
-    NotFromTask, ProjectView, QueuedFor, Task, TaskError, TaskNow, TaskStage, TaskView,
+    NotFromTask, ProjectView, QueuedFor, Task, TaskError, TaskNow, TaskStage, TaskView, WhyNot,
 };
 use acton_ai::session::note::NewPlace;
 use acton_ai::worktrees::WorktreeError;
@@ -185,6 +185,9 @@ pub fn unusable(folder: &Path, why: &FolderTrouble, home: Option<&Path>) -> Stri
              them out.",
             of(other)
         ),
+        FolderTrouble::KeptApart => format!(
+            "No task begins in {place}: ChatGPT sign-ins or the app's own files are kept there."
+        ),
         _ => format!("No task begins in {place}."),
     }
 }
@@ -260,9 +263,105 @@ pub fn stands(view: &TaskView) -> String {
             return format!("Begins when task {other} is done, which works in the same files");
         }
         TaskNow::Elsewhere => "Stop it there to go on with it here",
+        TaskNow::AtRest if view.task.stage == TaskStage::BrokenOff => return broke_off_as(view),
         _ => return how_far(&view.task.stage, view.now == TaskNow::Open),
     };
     says.to_owned()
+}
+
+/// How a task broke off, as far as that says what it waits for.
+fn broke_off_as(view: &TaskView) -> String {
+    match &view.why_not {
+        Some(WhyNot::TheyLeft) => "Stopped when you left".to_owned(),
+        Some(WhyNot::UsedUp) if view.spending.is_used_up() => {
+            "Broke off, and its limit is used up".to_owned()
+        }
+        Some(WhyNot::UsedUp) => "Broke off, and the project's limit is used up".to_owned(),
+        Some(WhyNot::Trouble(why)) => no_way_on(why),
+        _ => how_far(&view.task.stage, false),
+    }
+}
+
+/// Whether a task was to go on and could not.
+pub const fn cannot_go_on(view: &TaskView) -> bool {
+    matches!(
+        (&view.now, &view.why_not),
+        (TaskNow::AtRest, Some(WhyNot::Trouble(_)))
+    )
+}
+
+fn no_way_on(why: &TaskError) -> String {
+    format!("It can't go on. {}", sentence(&why.to_string()))
+}
+
+/// That a task the person had go on could not.
+pub fn could_not_go_on(number: u32, why: &TaskError) -> String {
+    format!("Task {number} can't go on. {}", sentence(&why.to_string()))
+}
+
+/// That the engine refused to have a task go on.
+pub fn did_not_go_on(number: u32, why: &NotDone) -> String {
+    match why {
+        NotDone::Said(TaskError::UsedUp) => format!(
+            "Task {number} doesn't go on, because its limit or the project's is used up. Raise it \
+             first."
+        ),
+        NotDone::Said(why) if !matches!(why, TaskError::Worktree(_)) => {
+            could_not_go_on(number, why)
+        }
+        why => format!("Task {number} doesn't go on. {}", not_done(why)),
+    }
+}
+
+/// Why a task that broke off waits for a word, for the question about it.
+pub fn why_not(why: &WhyNot) -> String {
+    match why {
+        WhyNot::TheyLeft => "Stopped when you left.".to_owned(),
+        WhyNot::WentOnBefore => {
+            "Went on by itself before, and the program it ran in ended again.".to_owned()
+        }
+        WhyNot::EachTime => "The program it ran in ended. You are asked each time, as the \
+                             project's settings say."
+            .to_owned(),
+        WhyNot::NoBudget => "The program it ran in ended. You are asked because the project has \
+                             no limit and this provider is not on this machine."
+            .to_owned(),
+        WhyNot::Trouble(why) => no_way_on(why),
+        // And whatever reason a later engine has.
+        _ => "The program it ran in ended.".to_owned(),
+    }
+}
+
+/// What stands over the question about so many tasks, and its two answers.
+pub fn broke_off(tasks: usize) -> (String, &'static str, &'static str) {
+    match tasks {
+        1 => (
+            "A TASK IS NOT FINISHED".to_owned(),
+            "Have it go on",
+            "Leave it",
+        ),
+        many => (
+            format!("{many} TASKS ARE NOT FINISHED"),
+            "Have them go on",
+            "Leave them",
+        ),
+    }
+}
+
+/// That these tasks go on by themselves. `None` for none.
+pub fn went_on(tasks: &[u32]) -> Option<String> {
+    let after = "after the program that worked on";
+    match tasks {
+        [] => None,
+        [one] => Some(format!("Task {one} went on by itself {after} it ended.")),
+        [first @ .., last] => {
+            let first: Vec<_> = first.iter().map(ToString::to_string).collect();
+            let first = first.join(", ");
+            Some(format!(
+                "Tasks {first} and {last} went on by themselves {after} them ended."
+            ))
+        }
+    }
 }
 
 fn how_far(stage: &TaskStage, is_open: bool) -> String {

@@ -23,9 +23,9 @@ use acton_ai::projects::work::coordinator::{
     AnswerStart, CloseCoordinator, OpenCoordinator, StopAll,
 };
 use acton_ai::projects::work::{
-    HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView, ProjectWork,
-    ReadTaskDiff, SetTaskBudget, Settle, SettleTask, StartTask, StopTask, TaskNow, TaskRuns,
-    TaskSaid, TaskStage, WatchTasks, WorkConfig, chats_of,
+    EnterProject, HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView,
+    ProjectWork, PutOffTasks, ReadTaskDiff, SetTaskBudget, Settle, SettleTask, StartTask, StopTask,
+    TaskNow, TaskRuns, TaskSaid, TaskStage, WatchTasks, WorkConfig, chats_of,
 };
 use acton_ai::safe_defaults::{SafeStart, WorkFolder};
 use acton_ai::types::ChangeId;
@@ -44,7 +44,7 @@ use crate::instructions;
 use crate::models::Offer;
 use crate::open_chats::child;
 use crate::servers::Named;
-use crate::trust::{self, Closed};
+use crate::trust::{self, Closed, NoFolder};
 
 /// How long the engine gets to take an order. Opening a task copies the
 /// project's files and starts what its setup names, which can take long.
@@ -178,8 +178,8 @@ impl std::fmt::Debug for Setup {
 struct Work {
     /// The engine's actor for it.
     actor: ActorHandle,
-    /// The first of its folders, as its file last said.
-    folder: Option<PathBuf>,
+    /// Its folders, as its file last said.
+    folders: Vec<PathBuf>,
 }
 
 /// What outlives a restart of the actor.
@@ -354,6 +354,7 @@ fn configure(tasks: &mut ManagedActor<Idle, Tasks>, start: &Start) {
                         works.insert(Arc::clone(&key), work);
                     });
                     follow(actor, &key);
+                    enter(actor, &key);
                     for (id, order) in waiting {
                         make(actor, id, Arc::clone(&key), order);
                     }
@@ -447,11 +448,11 @@ fn work_of(actor: &Running, key: &str) -> Option<ActorHandle> {
     works.get(key).map(|work| work.actor.clone())
 }
 
-/// The folder that the agents of a project work in unless somebody says
-/// another.
-fn folder_of(project: &FoundProject) -> Option<PathBuf> {
+/// The folders that the agents of a project work in: the first unless
+/// somebody says another.
+fn folders_of(project: &FoundProject) -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
-    project.project.folders_at(&home).into_iter().next()
+    project.project.folders_at(&home)
 }
 
 /// Opens a project, or has its tasks looked at again: another program may
@@ -462,10 +463,11 @@ fn show(actor: &mut Running, project: FoundProject) {
         if let Some(start) = &actor.model.start {
             start.works.send_modify(|works| {
                 if let Some(work) = works.get_mut(&key) {
-                    work.folder = folder_of(&project);
+                    work.folders = folders_of(&project);
                 }
             });
         }
+        enter(actor, &key);
         drop(actor.handle().tracker().spawn(async move {
             if let Err(error) = work.ask_with_timeout(LookAtTasks, WITHIN).await {
                 tracing::warn!(%error, "the tasks are the ones known so far");
@@ -482,11 +484,43 @@ fn show(actor: &mut Running, project: FoundProject) {
     actor.model.opening.insert(Arc::clone(&key), Vec::new());
     let me = actor.handle().clone();
     drop(actor.handle().tracker().spawn(async move {
-        let folder = folder_of(&project);
-        let work = open(&start, &project, folder.as_deref()).await;
-        let work = work.map(|actor| Work { actor, folder });
+        let folders = folders_of(&project);
+        let first = folders.first().map(PathBuf::as_path);
+        let work = open(&start, &project, first).await;
+        let work = work.map(|actor| Work { actor, folders });
         let work = work.map_err(|error| Arc::from(format!("{error:#}")));
         me.send(Opened { key, work }).await;
+    }));
+}
+
+/// Says to the engine that the person came to work in a project. Tasks whose
+/// program died go on then, where that needs nobody's word.
+///
+/// They start without an order, so the app's own rule about folders is asked
+/// first. Where it refuses one of the project's, each task waits for a press.
+fn enter(actor: &Running, key: &Arc<str>) {
+    let Some(start) = actor.model.start.clone() else {
+        return;
+    };
+    let Some(Work {
+        actor: work,
+        folders,
+    }) = start.works.borrow().get(key).cloned()
+    else {
+        return;
+    };
+    drop(actor.handle().tracker().spawn(async move {
+        for folder in folders {
+            // The engine has its own word for one that isn't there.
+            if let Some(NoFolder::HoldsSignIn | NoFolder::SignInUnasked) =
+                refused(&start, folder).await
+            {
+                return;
+            }
+        }
+        if let Err(error) = work.ask_with_timeout(EnterProject, WITHIN).await {
+            tracing::warn!(%error, "no task goes on by itself");
+        }
     }));
 }
 
@@ -711,6 +745,7 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
                 let order = HandOut {
                     agent: agent.map(|agent| agent.to_string()),
                     words: words.to_string(),
+                    title: None,
                     writes,
                     folder,
                     from_task,
@@ -733,6 +768,10 @@ fn make(actor: &mut Running, id: OrderId, key: Arc<str>, order: Order) {
                 let answered = work.ask_with_timeout(AnswerStart { id, answer }, WITHIN);
                 // One that was not open any more is gone from the view.
                 answered.await.map(|_| Done::Heard).map_err(unknown)
+            }
+            Order::PutOff(tasks) => {
+                let put_off = work.ask_with_timeout(PutOffTasks { tasks }, WITHIN).await;
+                put_off.map(|_| Done::Heard).map_err(unknown)
             }
             Order::StopAll => {
                 let stopped = work.ask_with_timeout(StopAll, WITHIN).await;
@@ -798,12 +837,19 @@ async fn may_work_in(start: &Start, key: &str, of: Where) -> Result<(), NotDone>
     };
     let folder = folder.or_else(|| {
         let works = start.works.borrow();
-        works.get(key).and_then(|work| work.folder.clone())
+        works.get(key)?.folders.first().cloned()
     });
     // The engine says it when there is none.
     let Some(folder) = folder else {
         return Ok(());
     };
+    refused(start, folder)
+        .await
+        .map_or(Ok(()), |why| Err(NotDone::Folder(why)))
+}
+
+/// Why no agent may work in `folder`, by the app's own rule.
+async fn refused(start: &Start, folder: PathBuf) -> Option<NoFolder> {
     let setup = Arc::clone(&start.setup);
     // It may be on a slow disk.
     let looking = tokio::task::spawn_blocking(move || {
@@ -811,10 +857,7 @@ async fn may_work_in(start: &Start, key: &str, of: Where) -> Result<(), NotDone>
         let lists = trust::lists_tools(&setup.config);
         trust::apart_from(folder, &setup.closed, lists)
     });
-    match looking.await {
-        Ok(Err(why)) => Err(NotDone::Folder(why)),
-        Ok(Ok(_)) | Err(_) => Ok(()),
-    }
+    looking.await.ok()?.err()
 }
 
 async fn looked(work: &ActorHandle, number: u32) -> Result<Done, NotDone> {

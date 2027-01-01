@@ -230,7 +230,7 @@ impl Board {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if self.go_to_a_start(window, cx) {
+        if self.go_to_what_broke_off(window, cx) || self.go_to_a_start(window, cx) {
             return true;
         }
         let Some(shown) = self.in_front().and_then(|page| page.chat.as_ref()) else {
