@@ -210,7 +210,11 @@ fn one_sided(file: &NotMarked, made: Option<MadeOf>) -> String {
         MadeOf::Deleted => "This change deletes it.",
         _ => "This change has another version of it.",
     };
-    format!("{did} {now}")
+    let is_gone = matches!(made, MadeOf::Deleted | MadeOf::StaysAway);
+    match file.still_named().filter(|_| is_gone) {
+        Some(named) => format!("{did} {now} {}", one_line(&named, LINE_MAX)),
+        None => format!("{did} {now}"),
+    }
 }
 
 /// A task as the engine names it beside a change, as in `task 3`.
