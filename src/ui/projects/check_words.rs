@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use acton_ai::projects::work::{CheckFailure, CheckOutcome, CheckStep, TaskCheck, Undecided};
+use acton_ai::projects::work::{
+    AgentVerdict, CheckFailure, CheckOutcome, CheckStep, TaskCheck, Undecided,
+};
 
 use super::words::{LINE_MAX, sentence};
 use crate::trust::shown::one_line;
@@ -157,7 +159,7 @@ fn by(check: &TaskCheck) -> String {
     let agent = check
         .by_agent
         .as_ref()
-        .map(|said| one_line(&said.agent, 60));
+        .map(|said| format!("the agent {}", one_line(&said.agent, 60)));
     let wrong = matches!(check.outcome, CheckOutcome::Failed(CheckFailure::SaidSo));
     match (command, agent) {
         (None, Some(agent)) if wrong => format!("{agent} says that the work is not right"),
@@ -203,6 +205,25 @@ fn undecided(why: &Undecided, command: &str) -> String {
     }
 }
 
+/// How sure the second agent was, and how closely it looked.
+fn of_its_look(said: &AgentVerdict) -> impl Iterator<Item = String> + '_ {
+    let agent = one_line(&said.agent, 60);
+    let by_file = said.by_file.then(|| {
+        format!(
+            "The change is long, so {agent} was asked about whole files and not about each place. \
+             It looked less closely."
+        )
+    });
+    let taken_back = said.taken_back.iter().map(move |place| {
+        format!(
+            "{agent} first said that nobody asked for this, and took that back when it was asked \
+             again. Look at it yourself: {}",
+            one_line(place, LINE_MAX)
+        )
+    });
+    taken_back.chain(by_file)
+}
+
 /// What else the person should know of it before they decide.
 pub fn besides(check: &TaskCheck, has_changed: bool) -> Vec<String> {
     let files = |files: &[PathBuf]| {
@@ -227,7 +248,9 @@ pub fn besides(check: &TaskCheck, has_changed: bool) -> Vec<String> {
             files(&check.deleted)
         )
     });
-    changed.into_iter().chain(wrote).chain(deleted).collect()
+    let said = check.by_agent.iter().flat_map(of_its_look);
+    let of_command = changed.into_iter().chain(wrote).chain(deleted);
+    said.chain(of_command).collect()
 }
 
 /// The commit that alone has the agent's files, when they are not back in
@@ -347,11 +370,29 @@ mod tests {
         assert_eq!(
             came(&said, false).as_deref(),
             Some(
-                "The check failed: “make test” passed, and reviewer says that the work is not \
-                 right."
+                "The check failed: “make test” passed, and the agent reviewer says that the \
+                 work is not right."
             )
         );
         assert!(printed(&said).is_empty());
+    }
+
+    #[test]
+    fn what_the_second_agent_was_not_sure_of_is_said() {
+        let verdict = json!({
+            "agent": "reviewer",
+            "provider": "local",
+            "why": "It works.",
+            "taken_back": ["units.py, line 9: +round(km, 5)"],
+            "by_file": true,
+        });
+        let said = check(json!("passed"), json!({ "by_agent": verdict }));
+        let who = came(&said, false).expect("it passed");
+        assert!(who.contains("the agent reviewer says that the work is right"));
+        let besides = besides(&said, false);
+        assert_eq!(besides.len(), 2, "{besides:?}");
+        assert!(besides[0].ends_with("yourself: units.py, line 9: +round(km, 5)"));
+        assert!(besides[1].ends_with("It looked less closely."));
     }
 
     #[test]
