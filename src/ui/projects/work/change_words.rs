@@ -190,7 +190,8 @@ fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
             let made = fitted.has_answer.then(|| change.made_of(file));
             one_sided(file, made)
         });
-        [both].into_iter().chain(unseen)
+        let tests = tests_changed(&fitted.branch_tests);
+        [both].into_iter().chain(unseen).chain(tests)
     });
     since.chain(brings).chain(fitted)
 }
@@ -279,6 +280,18 @@ pub fn ignored(files: &[PathBuf], more: usize, is_empty: bool) -> String {
     };
     let files = names_and(files, more);
     format!("The worktree has files that git ignores: {files}. {when} Copy what you need first.")
+}
+
+/// That a fitted change takes lines from `tests` that the branch brought. A
+/// check passes too where the agent changed what they expect.
+fn tests_changed(tests: &[PathBuf]) -> Option<String> {
+    (!tests.is_empty()).then(|| {
+        format!(
+            "It changes lines of tests that your branch brought or changed: {}. See whether they \
+             still expect what you want.",
+            names(tests)
+        )
+    })
 }
 
 /// That nobody knows whether a fitted change works with the branch. `has_one`
@@ -596,6 +609,12 @@ mod tests {
             "{says}"
         );
         assert!(says.contains("throw it away"), "{says}");
+        assert_eq!(tests_changed(&[]), None);
+        let says = tests_changed(&files[..1]).expect("there is one");
+        assert!(
+            says.contains("your branch brought or changed: 1.rs."),
+            "{says}"
+        );
         let says = ignored(&files[..1], 0, true);
         assert!(says.contains("when you close the task"), "{says}");
     }
