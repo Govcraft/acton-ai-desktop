@@ -70,10 +70,15 @@ pub enum Bears {
 
 /// The names of `files`, as many as a line has room for.
 fn names(files: &[PathBuf]) -> String {
+    names_and(files, 0)
+}
+
+/// The same where there are `more` than those.
+fn names_and(files: &[PathBuf], more: usize) -> String {
     const SOME: usize = 4;
     let some = files.iter().take(SOME).map(|file| name(file));
     let some = some.collect::<Vec<_>>().join(", ");
-    match files.len().saturating_sub(SOME) {
+    match files.len().saturating_sub(SOME) + more {
         0 => some,
         1 => format!("{some} and 1 more"),
         more => format!("{some} and {more} more"),
@@ -260,6 +265,30 @@ pub fn left_out(left: &[LeftOut]) -> impl Iterator<Item = (Bears, String)> {
         };
         (Bears::Know, says)
     })
+}
+
+/// What of the files that git ignores goes with the worktree, in each way that
+/// the task can end. `more` are not in `files`, and `is_empty` says that the
+/// task changed nothing else, so that it can only be closed.
+pub fn ignored(files: &[PathBuf], more: usize, is_empty: bool) -> String {
+    let when = if is_empty {
+        "They are deleted with it when you close the task."
+    } else {
+        "They are no part of the change, and are deleted with the worktree when you merge it, \
+         keep it as a branch or throw it away."
+    };
+    let files = names_and(files, more);
+    format!("The worktree has files that git ignores: {files}. {when} Copy what you need first.")
+}
+
+/// That nobody knows whether a fitted change works with the branch. `has_one`
+/// says whether the project has a command that could tell.
+pub fn untested(has_one: bool) -> String {
+    let says = "No command has tested the fitted files.";
+    if has_one {
+        return says.to_owned();
+    }
+    format!("{says} The project can have one, under “Check the work”.")
 }
 
 /// Why a change can't be merged, and what the person can do.
@@ -561,6 +590,14 @@ mod tests {
         let files: Vec<PathBuf> = (1..=6).map(|n| format!("{n}.rs").into()).collect();
         assert_eq!(names(&files[..2]), "1.rs, 2.rs");
         assert_eq!(names(&files), "1.rs, 2.rs, 3.rs, 4.rs and 2 more");
+        let says = ignored(&files[..1], 2, false);
+        assert!(
+            says.contains("git ignores: 1.rs and 2 more. They"),
+            "{says}"
+        );
+        assert!(says.contains("throw it away"), "{says}");
+        let says = ignored(&files[..1], 0, true);
+        assert!(says.contains("when you close the task"), "{says}");
     }
 
     #[test]

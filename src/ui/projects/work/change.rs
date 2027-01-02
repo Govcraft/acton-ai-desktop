@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use acton_ai::projects::work::{Settle, Spending, TaskNow, TaskView};
 use acton_ai::types::ChangeId;
-use acton_ai::worktrees::{Change, ChangedFile, MergeAs};
+use acton_ai::worktrees::{Change, ChangedFile, Ignored, MergeAs};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -27,11 +27,12 @@ use super::{Asked, Board, words};
 use crate::chat::state::OPENS_AFTER;
 use crate::diff::{Kind, Row};
 use crate::tasks::{Differs, Done, NotDone, Order};
-use crate::theme::{Palette, Type, Typeset as _, space};
+use crate::theme::{Palette, Type, Typeset as _, size, space};
 use crate::trust::shown::one_line;
 use crate::ui::calls::{change_box, label};
 use crate::ui::check::said;
 use crate::ui::choice::one_of;
+use crate::ui::copy::CopyButton;
 use crate::ui::projects::check_words;
 use crate::ui::projects::words::LINE_MAX;
 use crate::ui::sent;
@@ -622,6 +623,17 @@ impl Board {
             .into_any_element()
     }
 
+    /// That only the agent looked at whether its change and the branch work
+    /// together, for one that was fitted.
+    fn untested(&self, page: &ChangePage, change: &Change, palette: Palette) -> Option<Div> {
+        let view = self.task_now(page.number)?;
+        let is_untested = !page.was_at_work && view.task.is_fitted_untested(change);
+        is_untested.then(|| {
+            let says = change_words::untested(self.project.project.check.is_some());
+            before_line((Bears::Know, says), palette)
+        })
+    }
+
     pub(super) fn change_body(&self, page: &ChangePage, palette: Palette) -> Div {
         // What stops a merge is on the list of what to know already.
         let before = page.change.as_deref();
@@ -650,6 +662,8 @@ impl Board {
         let checked = (!page.was_at_work)
             .then(|| self.check_of(page.number, change, palette))
             .flatten();
+        let ignored = change.ignored.as_ref();
+        let ignored = ignored.map(|it| self::ignored(it, change.files.is_empty(), palette));
         if change.files.is_empty() {
             let left = change_words::left_out(&change.left_out);
             let nothing = self.only_in(page.number).is_none();
@@ -664,12 +678,15 @@ impl Board {
                 .children(at_work)
                 .children(nothing)
                 .children(checked)
+                .children(ignored)
                 .children(left.map(|line| before_line(line, palette)));
         }
         let before = v_flex()
             .gap(space::S3)
             .children(before.into_iter().map(|line| before_line(line, palette)))
             .children(checked)
+            .children(self.untested(page, change, palette))
+            .children(ignored)
             .child(self.asks_again(page));
         let files = change.files.iter().enumerate();
         let files = files.map(|(nth, file)| self.file(page, nth, file, palette));
@@ -1123,6 +1140,36 @@ pub(super) fn before_line((bears, says): (Bears, String), palette: Palette) -> D
                 .min_w_0()
                 .typeset(Type::UI)
                 .child(SharedString::from(says)),
+        )
+}
+
+/// The files that git ignores and that go with the worktree, with the way to
+/// them.
+fn ignored(ignored: &Ignored, is_empty: bool, palette: Palette) -> Div {
+    let says = change_words::ignored(&ignored.files, ignored.more, is_empty);
+    let copied = ignored.top.clone();
+    let first = ignored.files.first().map(|file| ignored.top.join(file));
+    let shown = first.unwrap_or_else(|| copied.clone());
+    v_flex()
+        .gap(space::S3)
+        .child(before_line((Bears::Know, says), palette))
+        .child(
+            h_flex()
+                .gap(space::S3)
+                .pl(size::MARK + space::S3)
+                .child(
+                    Button::new("change-show-ignored")
+                        .label("Show in its folder")
+                        .accessibility_label("Show the first ignored file in its folder")
+                        .outline()
+                        .small()
+                        .on_click(move |_, _, cx| cx.reveal_path(&shown)),
+                )
+                .child(CopyButton::new(
+                    "change-copy-worktree",
+                    "Copy the worktree's path",
+                    move || copied.display().to_string(),
+                )),
         )
 }
 

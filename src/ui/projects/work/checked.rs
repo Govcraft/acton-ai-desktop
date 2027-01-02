@@ -119,7 +119,7 @@ impl Board {
             Tone::Bad => Bears::Stops,
             Tone::Open => Bears::Know,
         };
-        let has_changed = check.of.as_ref().is_some_and(|of| *of != now.id);
+        let has_changed = !check.is_of(now);
         let besides = check_words::besides(check, has_changed);
         let why = check.by_agent.as_ref().filter(|said| !said.why.is_empty());
         let why = why.map(|verdict| {
