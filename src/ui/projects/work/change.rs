@@ -318,9 +318,12 @@ impl Board {
         };
         page.look_failed = false;
         let was = page.change.replace(Arc::clone(&change));
-        let is_first = was.is_none();
+        // There was nothing to choose about one without files.
+        let is_first = was.as_ref().is_none_or(|was| was.files.is_empty());
         let is_new = was.is_none_or(|was| was.id != change.id);
-        let as_edits = change.fits.is_err() && change_words::goes_to(&change, true).is_some();
+        let as_edits = !change.files.is_empty()
+            && change.fits.is_err()
+            && change_words::goes_to(&change, true).is_some();
         if is_first && as_edits {
             page.as_edits = true;
         }
@@ -649,13 +652,17 @@ impl Board {
             .flatten();
         if change.files.is_empty() {
             let left = change_words::left_out(&change.left_out);
+            let nothing = self.only_in(page.number).is_none();
+            let nothing = nothing.then(|| {
+                let (says, why) = change_words::nothing(change);
+                v_flex()
+                    .gap(space::S3)
+                    .child(said(says, palette.text))
+                    .children(why.into_iter().map(|line| before_line(line, palette)))
+            });
             return body
                 .children(at_work)
-                .children(
-                    self.only_in(page.number)
-                        .is_none()
-                        .then(|| said(change_words::NOTHING, palette.text)),
-                )
+                .children(nothing)
                 .children(checked)
                 .children(left.map(|line| before_line(line, palette)));
         }
@@ -804,19 +811,27 @@ impl Board {
             .is_some_and(|change| change.files.is_empty());
         let only_in = self.only_in(number);
         if page.is_gone || (is_empty && only_in.is_none()) {
+            // An agent that fitted its change may have dropped it too soon.
+            let change = page.change.as_ref().filter(|_| !page.is_gone);
+            let is_busy = self.is_busy(number) || page.was_at_work;
+            let other = change.and_then(|it| self.other_version(it, is_open && !is_busy));
             return Some(
-                h_flex().child(
-                    Button::new("change-close")
-                        .label(if is_settling {
-                            "Closing it…"
-                        } else {
-                            "Close task"
-                        })
-                        .primary()
-                        .small()
-                        .disabled(!is_open)
-                        .on_click(self.does(|this, _, cx| this.close(cx))),
-                ),
+                h_flex()
+                    .flex_wrap()
+                    .gap(space::S3)
+                    .child(
+                        Button::new("change-close")
+                            .label(if is_settling {
+                                "Closing it…"
+                            } else {
+                                "Close task"
+                            })
+                            .primary()
+                            .small()
+                            .disabled(!is_open)
+                            .on_click(self.does(|this, _, cx| this.close(cx))),
+                    )
+                    .children(other.map(Button::outline)),
             );
         }
         if page.change.is_none() && !page.look_failed {
@@ -876,6 +891,19 @@ impl Board {
                     this.is_about(About::Merge, window, cx);
                 })),
         )
+    }
+
+    /// The button that puts the other version of a change in its place.
+    fn other_version(&self, change: &Change, is_open: bool) -> Option<Button> {
+        change.has_other_version.then(|| {
+            let (label, tip) = change_words::other_version(change);
+            Button::new("change-other")
+                .label(label)
+                .tooltip(tip)
+                .small()
+                .disabled(!is_open)
+                .on_click(self.does(|this, _, cx| this.swap(cx)))
+        })
     }
 
     /// The button that asks about another way.
@@ -953,18 +981,10 @@ impl Board {
                 .on_click(self.does(|this, _, cx| this.merge(cx)))
         });
         let message = message.filter(|_| fits.is_none());
-        let other = change.has_other_version.then(|| {
-            let (label, tip) = change_words::other_version(change);
-            Button::new("change-other")
-                .label(label)
-                .tooltip(tip)
-                .map(|button| match is_kept {
-                    true => button.primary(),
-                    false => button.outline(),
-                })
-                .small()
-                .disabled(!is_open || is_busy)
-                .on_click(self.does(|this, _, cx| this.swap(cx)))
+        let other = self.other_version(change, is_open && !is_busy);
+        let other = other.map(|button| match is_kept {
+            true => button.primary(),
+            false => button.outline(),
         });
         let (first, other) = if is_kept {
             (other, None)

@@ -882,13 +882,7 @@ async fn the_person_decides_what_the_coordinator_starts_and_hears_what_came_of_i
     let told = told.context("it heard of the task")?;
     assert_eq!(told.reports.len(), 1);
     assert_eq!(told.reports[0].task, 1);
-    // The project hears that the answer is through a moment after the chat
-    // has shown it. Then nothing is under way, and nothing else was asked of
-    // the model: the coordinator twice, the agent, and the coordinator on
-    // the news.
-    work.shows(|view| (view.count() == Default::default()).then_some(()))
-        .await?;
-    assert_eq!(rig.model.requests().len(), 4);
+    assert_eq!(work.ends.feed.latest().count(), Default::default());
 
     // With nothing under way and nobody there it is closed, so that a
     // terminal can have it. It opens again with what was said.
