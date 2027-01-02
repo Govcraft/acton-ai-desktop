@@ -44,7 +44,15 @@ pub const SEEN_NOW: &str = "The change can be looked at again, so nothing was do
      it is.";
 
 /// What is said when an agent did nothing.
-pub const NOTHING: &str = "The agent changed no files.";
+const NOTHING: &str = "The agent changed no files.";
+
+/// What is said when a change was fitted to the branch and nothing of it is
+/// left.
+const NOTHING_LEFT: &str = "Nothing of the change is left to merge. Your branch has all of it, or \
+                            its agent took it back.";
+
+/// What is said of the change that was there before it was fitted.
+const KEPT_BEFORE: &str = "The change from before is kept until you close the task.";
 
 /// Where it stands why there is no merge.
 pub const STOPPED: &str = "Why it can't be merged stands at the top.";
@@ -134,6 +142,17 @@ pub fn before(change: &Change, as_edits: bool) -> Vec<(Bears, String)> {
     says
 }
 
+/// What is said of a change that has no files, and what there is to know of
+/// it. One that was fitted to the branch had some before.
+pub fn nothing(change: &Change) -> (&'static str, Vec<(Bears, String)>) {
+    let Some(_) = change.fitted else {
+        return (NOTHING, Vec::new());
+    };
+    let before = change.has_other_version.then(|| KEPT_BEFORE.to_owned());
+    let why = began(change).chain(before);
+    (NOTHING_LEFT, why.map(|says| (Bears::Know, says)).collect())
+}
+
 /// What there is to know of the changes that this one began with.
 fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
     let after = change.after.iter().filter(|after| after.has_changed);
@@ -186,6 +205,7 @@ fn one_sided(file: &NotMarked, made: Option<MadeOf>) -> String {
     let now = match made {
         MadeOf::StaysAway => "It stays away.",
         MadeOf::ComesBack => "This change brings it back.",
+        MadeOf::New => "This change adds it.",
         MadeOf::AsOnBranch => "It stays as your branch has it.",
         MadeOf::Deleted => "This change deletes it.",
         _ => "This change has another version of it.",
@@ -520,6 +540,15 @@ mod tests {
         assert_eq!(
             one_sided(&file, Some(MadeOf::ComesBack)),
             format!("{did} This change brings it back.")
+        );
+        let mut file = file;
+        file.path = "text.py".into();
+        file.on_branch = SideDid::NeverHadIt;
+        file.in_change = SideDid::RenamedFrom("words.py".into());
+        assert_eq!(
+            one_sided(&file, Some(MadeOf::New)),
+            "text.py: your branch never had it, and the agent renamed words.py to it. This \
+             change adds it."
         );
     }
 
